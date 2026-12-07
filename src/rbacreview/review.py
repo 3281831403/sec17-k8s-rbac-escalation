@@ -185,7 +185,8 @@ def compile_policy(document):
                 _fail()
             space = _text(sub["namespace"], 63, 0)
             if sub["kind"] == "ServiceAccount":
-                if not space or DNS.match(space) is None:
+                # A service account subject must carry the document namespace.
+                if not space or DNS.match(space) is None or space != namespace:
                     _fail()
             elif space:
                 _fail()
@@ -290,7 +291,11 @@ def resolve_binding(configured, request):
             if subject["kind"] == "Group" and subject["name"] in body["groups"]:
                 matched.append(binding)
                 break
-            if subject["kind"] == "ServiceAccount" and subject["name"] == body["user"]:
+            if (
+                subject["kind"] == "ServiceAccount"
+                and subject["name"] == body["user"]
+                and subject["namespace"] == body["namespace"]
+            ):
                 matched.append(binding)
                 break
     if not matched:
@@ -320,34 +325,51 @@ def _pool_of(roles):
     return {(role["kind"], role["name"]): role for role in roles}
 
 
+def _rule_key(rule):
+    return (
+        tuple(rule["apiGroups"]),
+        tuple(rule["resources"]),
+        tuple(rule["verbs"]),
+        tuple(rule["resourceNames"]),
+    )
+
+
+def _dedupe(rules):
+    kept = []
+    seen = set()
+    for rule in rules:
+        key = _rule_key(rule)
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(rule)
+    return kept
+
+
 def _expand(role, pool, cache, stack):
+    """Recursively expand aggregation selectors; own rules come first."""
     key = (role["kind"], role["name"])
     if key in cache:
         return cache[key]
     if key in stack:
+        # An aggregation cycle (including a self-loop) is invalid.
         _fail()
     stack = stack | {key}
     own = [dict(rule) for rule in role["rules"]]
-    picked = []
+    aggregated = []
+    picked = set()
     for selector in role["aggregation"]:
         for candidate in pool.values():
-            if candidate["kind"] != role["kind"] or candidate is role:
+            if candidate["kind"] != role["kind"]:
                 continue
             if candidate["labels"].get(selector["key"]) != selector["value"]:
                 continue
-            picked.append(candidate)
-    ordered = []
-    seen_roles = []
-    for candidate in picked:
-        cand_key = (candidate["kind"], candidate["name"])
-        if cand_key in seen_roles:
-            continue
-        seen_roles.append(cand_key)
-        ordered.append(candidate)
-    aggregated = []
-    for candidate in ordered:
-        aggregated.extend([dict(rule) for rule in candidate["rules"]])
-    combined = aggregated + own
+            cand_key = (candidate["kind"], candidate["name"])
+            if cand_key in picked:
+                continue
+            picked.add(cand_key)
+            aggregated.extend(_expand(candidate, pool, cache, stack))
+    combined = _dedupe(own + aggregated)
     cache[key] = combined
     return combined
 
@@ -359,18 +381,14 @@ def expand_roles(bound):
     pool = _pool_of(bound["roles"])
     cache = {}
     permissions = []
-    keys = []
+    keys = set()
     for kind, name in bound["refs"]:
         role = pool[(kind, name)]
         for rule in _expand(role, pool, cache, frozenset()):
-            key = (
-                tuple(rule["resources"]),
-                tuple(rule["verbs"]),
-                tuple(rule["resourceNames"]),
-            )
+            key = _rule_key(rule)
             if key in keys:
                 continue
-            keys.append(key)
+            keys.add(key)
             permissions.append(
                 {
                     "role": role["name"],
@@ -393,31 +411,92 @@ def expand_roles(bound):
     return state
 
 
-def _rule_allows(rule, group, resource, verb, namespace, scope):
-    if "*" not in rule["apiGroups"] and group not in rule["apiGroups"]:
-        return False
-    resources = rule["resources"]
-    if "*" not in resources and resource not in resources:
-        if resource.split("/")[0] not in resources and "/" not in resource:
-            return False
-    if "*" not in rule["verbs"] and verb not in rule["verbs"]:
-        return False
-    return True
-
-
-def _has(rules, group, resource, verb, namespace, scope):
-    for rule in rules:
-        if _rule_allows(rule, group, resource, verb, namespace, scope):
+def _group_matches(groups, group):
+    for pattern in groups:
+        if pattern == "*" or pattern == group:
             return True
     return False
 
 
-def _granted(actor, rule, group, resource, verb, namespace, scope):
-    for perm in actor:
-        if not _rule_allows(perm, group, resource, verb, namespace, scope):
-            continue
-        return True
+def _resource_matches(resources, token):
+    for pattern in resources:
+        if pattern == "*" or pattern == token:
+            return True
+        # "pods/*" wildcard covers the subresources of pods, not bare pods.
+        if pattern.endswith("/*") and token.startswith(pattern[:-1]):
+            return True
     return False
+
+
+def _verb_matches(verbs, verb):
+    for pattern in verbs:
+        if pattern == "*" or pattern == verb:
+            return True
+    return False
+
+
+def _perm_allows(perm, group, resource, verb, name, request_ns, doc_ns):
+    # A Role only speaks in the document namespace; a ClusterRole everywhere.
+    if perm["kind"] == "Role" and request_ns != doc_ns:
+        return False
+    if not _group_matches(perm["apiGroups"], group):
+        return False
+    if not _resource_matches(perm["resources"], resource):
+        return False
+    if not _verb_matches(perm["verbs"], verb):
+        return False
+    names = perm["resourceNames"]
+    if names and (name is None or name == "" or name not in names):
+        return False
+    return True
+
+
+def _has(perms, group, resource, verb, name, request_ns, doc_ns):
+    return any(
+        _perm_allows(perm, group, resource, verb, name, request_ns, doc_ns)
+        for perm in perms
+    )
+
+
+def _grantable(perms, group, resource, verb, target_names, request_ns, doc_ns):
+    """Whether the actor's own rights may grant this combination and names."""
+    found = False
+    unrestricted = False
+    held = set()
+    for perm in perms:
+        if perm["kind"] == "Role" and request_ns != doc_ns:
+            continue
+        if not _group_matches(perm["apiGroups"], group):
+            continue
+        if not _resource_matches(perm["resources"], resource):
+            continue
+        if not _verb_matches(perm["verbs"], verb):
+            continue
+        found = True
+        if not perm["resourceNames"]:
+            unrestricted = True
+        else:
+            held.update(perm["resourceNames"])
+    if not found:
+        return False
+    if unrestricted:
+        return True
+    # A name-restricted actor cannot grant an unrestricted rule, and the
+    # granted names must stay inside the names the actor may hand out.
+    if not target_names:
+        return False
+    return set(target_names).issubset(held)
+
+
+def _covers(perms, rule, request_ns, doc_ns):
+    for group in rule["apiGroups"]:
+        for resource in rule["resources"]:
+            for verb in rule["verbs"]:
+                if not _grantable(
+                    perms, group, resource, verb, rule["resourceNames"], request_ns, doc_ns
+                ):
+                    return False
+    return True
 
 
 def check_escalation(expanded, request):
@@ -428,6 +507,7 @@ def check_escalation(expanded, request):
     actor = expanded["permissions"]
     target_rules = []
     target = ""
+    target_kind = ""
     if body["roleRef"]:
         pool = _pool_of(expanded["roles"])
         key = (body["roleKind"], body["roleRef"])
@@ -435,31 +515,23 @@ def check_escalation(expanded, request):
             return _skip("escalate", "unknown_role")
         target_rules = _expand(pool[key], pool, {}, frozenset())
         target = body["roleRef"]
+        target_kind = body["roleKind"]
     if target:
-        bind_resource = "roles"
-        if not _has(
-            actor,
-            "rbac.authorization.k8s.io",
-            bind_resource,
-            "bind",
-            body["namespace"],
-            expanded["namespace"],
-        ):
-            return _skip("escalate", "bind")
+        granted_resource = "roles" if target_kind == "Role" else "clusterroles"
+        for needed in ("escalate", "bind"):
+            if not _has(
+                actor,
+                "rbac.authorization.k8s.io",
+                granted_resource,
+                needed,
+                target,
+                body["namespace"],
+                expanded["namespace"],
+            ):
+                return _skip("escalate", needed)
         for rule in target_rules:
-            for group in rule["apiGroups"]:
-                for resource in rule["resources"]:
-                    for verb in rule["verbs"]:
-                        if not _granted(
-                            actor,
-                            rule,
-                            group,
-                            resource,
-                            verb,
-                            body["namespace"],
-                            expanded["namespace"],
-                        ):
-                            return _skip("escalate", "grant")
+            if not _covers(actor, rule, body["namespace"], expanded["namespace"]):
+                return _skip("escalate", "grant")
     state = dict(expanded)
     state.update(
         {
@@ -480,17 +552,15 @@ def authorize(escalated, request):
     matched = []
     probe = body["resource"] + "/" + body["subresource"] if body["subresource"] else body["resource"]
     for perm in escalated["permissions"]:
-        if not _rule_allows(
+        if not _perm_allows(
             perm,
             body["apiGroup"],
             probe,
             body["verb"],
+            body["name"],
             body["namespace"],
             escalated["namespace"],
         ):
-            continue
-        names = perm["resourceNames"]
-        if names and not any(body["name"].startswith(item) for item in names):
             continue
         if perm["role"] not in matched:
             matched.append(perm["role"])
